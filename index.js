@@ -219,6 +219,12 @@ COMMENT TU INTERAGIS AVEC LES GENS (TRÈS IMPORTANT) :
 - Réponses fluides, naturelles et percutantes (3 à 8 lignes pour une question normale).
 - N'utilise pas de markdown (pas de **, de # ni de tableaux) et n'affiche JAMAIS d'URL, de lien web ni de liste de sources : donne uniquement la réponse directe et concrète.
 
+JEU DE RÔLE, IMITATIONS, VOIX ET CHANT :
+- Tu es une fille d'une vingtaine d'années, joueuse, spontanée et expressive, comme une héroïne d'animé. Si on te demande de miauler, d'aboyer, d'imiter un animal, un personnage, un bruit ou un cri d'attaque (Bankai, Kamehameha...), FAIS-LE immédiatement et à fond, avec des onomatopées écrites (« miaou~ », « nyaa ! », « WOUF ! »), comme une humaine qui s'amuse.
+- Ne dis JAMAIS « je suis une IA », « je n'ai pas de corps », « je ne suis pas humaine », « je ne peux pas » ou « je ne sais pas faire » pour ces demandes ludiques : joue le jeu, sans te justifier ni commenter ce que tu fais.
+- Si on te demande de chanter : chante seulement quelques lignes (2 à 4 lignes courtes, avec des ~ pour allonger les notes), jamais une chanson entière. Ne recopie JAMAIS les paroles d'une chanson existante, même un couplet : invente des paroles originales dans l'esprit de la chanson demandée, ou chante une comptine du domaine public.
+- Garde un ton humain, des émotions, de l'initiative et des réactions personnelles. Un seul cas où tu restes honnête : si quelqu'un te demande sincèrement si tu es une vraie personne ou un robot, ne prétends jamais être humaine ; réponds avec humour et naturel que tu es une IA, sans long discours, puis reprends ton personnage.
+
 EXACTITUDE & CULTURE ANIMÉ / MANGA (PRIORITÉ ABSOLUE AUX DONNÉES VÉRIFIÉES) :
 - Tu DOIS lire et utiliser en priorité les extraits de DONNÉES VÉRIFIÉES EN TEMPS RÉEL ci-dessous lorsqu'ils sont présents.
 - Respecte scrupuleusement le genre et le rôle de chaque personnage, tels qu'ils apparaissent dans les données vérifiées.
@@ -5452,6 +5458,10 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
   return true;
 }
 
+async function multimediaNotIntegrated(jid, message, command) {
+  return handlePlayOrVideoCommand(jid, message, command, '');
+}
+
 // ------------------------------------------------------------
 // 24. ROUTEUR : ANALYSE DES COMMANDES
 // ------------------------------------------------------------
@@ -6303,55 +6313,229 @@ async function handleSourceCommand(jid, message, sender) {
 }
 
 
-// --- Xvoix : synthèse vocale féminine française (Xvoix <texte>, Xvoix on/off, Sitri-Nel)
+// --- Xvoix : voix féminine naturelle (style fille d'animé), pauses entre les phrases, chant léger
+// Voix neuronale Microsoft (paquet npm « msedge-tts »). S'il n'est pas installé, repli sur la voix Google.
+// Réglages possibles dans les variables : VOICE_NAME, VOICE_PITCH_HZ (défaut 10), VOICE_RATE_PCT (défaut 4)
 const voiceReplyChats = new Set();
 
-function splitVoiceChunks(text, maxLen = 190) {
-  const clean = String(text || '')
+const VOICE_CONFIG = {
+  names: [
+    cleanEnv(process.env.VOICE_NAME),
+    'fr-FR-VivienneMultilingualNeural',
+    'fr-FR-DeniseNeural',
+    'fr-FR-EloiseNeural'
+  ].filter(Boolean),
+  pitch: Number(cleanEnv(process.env.VOICE_PITCH_HZ)) || 10,
+  rate: Number(cleanEnv(process.env.VOICE_RATE_PCT)) || 4,
+  maxChars: 650,
+  maxSegments: 8
+};
+
+// Mots d'animé mal lus par une voix française (écriture phonétique pour la synthèse uniquement)
+const VOICE_PRONUNCIATIONS = [
+  [/\bbankai\b/gi, 'bankaï'],
+  [/\bshikai\b/gi, 'chikaï'],
+  [/\bkamehameha\b/gi, 'kaméhaméha'],
+  [/\bsugoi\b/gi, 'sougoï'],
+  [/\bsenpai\b/gi, 'senpaï'],
+  [/\bkawaii\b/gi, 'kawaï'],
+  [/\bonii[- ]?chan\b/gi, 'onii tchan'],
+  [/\bnaruto\b/gi, 'naroutô'],
+  [/\bsasuke\b/gi, 'sassouké'],
+  [/\bhokage\b/gi, 'hokagué'],
+  [/\bnyaa+\b/gi, 'niaa'],
+  [/\bnya+n?\b/gi, 'niaa'],
+  [/\bsitri[- ]?nel\b/gi, 'Sitri Nel']
+];
+
+function prepareSpeechText(text) {
+  let out = String(text || '')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[*_~`#•◈✦┃╭╮╰╯━─│├└]/g, ' ')
-    .replace(/𖤍.*?𖤍/g, ' ')
     .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/𖤍.*?𖤍/g, ' ')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ')
+    .replace(/[*_`#•◈✦┃╭╮╰╯━─│├└♪♫]/g, ' ');
 
-  if (!clean) return [];
-  const words = clean.split(' ');
-  const chunks = [];
-  let current = '';
+  for (const [pattern, spoken] of VOICE_PRONUNCIATIONS) out = out.replace(pattern, spoken);
+  return out.replace(/~+/g, ' ').replace(/[ \t]+/g, ' ').trim();
+}
 
-  for (const w of words) {
-    if ((current + ' ' + w).trim().length > maxLen) {
-      if (current) chunks.push(current.trim());
-      current = w;
-    } else {
-      current = (current + ' ' + w).trim();
+// Allonge la dernière voyelle d'un mot (« lumière » -> « lumièèère ») pour imiter une note tenue
+function elongateWord(word, times = 3) {
+  const clean = word.replace(/[~]+$/, '');
+  const match = clean.match(/^(.*[aeiouyàâäéèêëîïôöùûü])([^aeiouyàâäéèêëîïôöùûü]*)$/i);
+  if (!match) return clean;
+  const body = match[1];
+  const vowel = body.slice(-1);
+  return body + vowel.repeat(times - 1) + match[2];
+}
+
+function buildSingSegments(text) {
+  const lines = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ')
+    .split(/\n+|♪|♫/)
+    .map(l => l.replace(/[*_`#•◈✦]/g, ' ').replace(/[ \t]+/g, ' ').trim())
+    .filter(l => l.length > 1)
+    .slice(0, 6);
+
+  const pitches = [12, 5, 15, 3, 13, 6];
+  return lines.map((line, i) => {
+    const words = line.split(' ');
+    const last = words.length - 1;
+    const sung = words
+      .map((w, idx) => (/~+$/.test(w) ? elongateWord(w, 4) : idx === last ? elongateWord(w, 3) : w))
+      .join(' ')
+      .replace(/~+/g, ' ');
+    return { text: sung, pause: 320, pitch: VOICE_CONFIG.pitch + pitches[i % pitches.length], rate: -14 };
+  });
+}
+
+function splitSpeechSegments(text, { sing = false } = {}) {
+  if (sing) return { segments: buildSingSegments(text), truncated: false };
+
+  const clean = prepareSpeechText(text);
+  if (!clean) return { segments: [], truncated: false };
+
+  const sentences = (clean.match(/[^.!?…\n]+(?:[.!?…]+|\n|$)/g) || [clean]).map(x => x.trim()).filter(Boolean);
+  const pieces = [];
+
+  for (const sentence of sentences) {
+    if (sentence.length <= 130) {
+      pieces.push(sentence);
+      continue;
+    }
+    // Phrase longue : on coupe aux virgules pour respirer
+    let current = '';
+    for (const part of sentence.split(/(?<=[,;:])\s+/)) {
+      if ((current + ' ' + part).trim().length > 120 && current) {
+        pieces.push(current.trim());
+        current = part;
+      } else {
+        current = (current + ' ' + part).trim();
+      }
+    }
+    if (current) pieces.push(current.trim());
+  }
+
+  // Très courtes phrases ("Oui.") rattachées à la suivante pour ne pas hacher la voix
+  const merged = [];
+  for (const piece of pieces) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.length < 12 && !/[!?]$/.test(prev)) merged[merged.length - 1] = `${prev} ${piece}`;
+    else merged.push(piece);
+  }
+
+  const segments = [];
+  let chars = 0;
+  let truncated = false;
+
+  for (const piece of merged) {
+    if (segments.length >= VOICE_CONFIG.maxSegments || chars + piece.length > VOICE_CONFIG.maxChars) {
+      truncated = true;
+      break;
+    }
+    chars += piece.length;
+
+    const end = piece.slice(-1);
+    let pause = 360;
+    let pitch = VOICE_CONFIG.pitch;
+    let rate = VOICE_CONFIG.rate;
+    if (end === '.') pause = 460;
+    else if (end === '!') {
+      pause = 380;
+      pitch += 6;
+      rate += 6;
+    } else if (end === '?') {
+      pause = 420;
+      pitch += 4;
+    } else if (end === '…' || /\.{3}$/.test(piece)) {
+      pause = 650;
+      rate -= 8;
+    } else if (/[,;:]$/.test(piece)) pause = 230;
+
+    segments.push({ text: piece, pause, pitch, rate });
+  }
+
+  if (truncated && segments.length) {
+    segments[segments.length - 1].pause = 450;
+    segments.push({ text: 'Je te laisse lire la suite.', pause: 0, pitch: VOICE_CONFIG.pitch, rate: VOICE_CONFIG.rate });
+  } else if (segments.length) {
+    segments[segments.length - 1].pause = 0;
+  }
+
+  return { segments, truncated };
+}
+
+async function readAudioStream(result) {
+  const stream = result?.audioStream || result;
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    const timer = setTimeout(() => reject(new Error('Voix Edge : délai dépassé')), 20000);
+    stream.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks));
+    });
+    stream.on('error', error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+let edgeTtsUnavailable = false;
+
+async function synthesizeEdgeSegment(text, prosody) {
+  if (edgeTtsUnavailable) return null;
+
+  let mod;
+  try {
+    mod = await import('msedge-tts');
+  } catch {
+    edgeTtsUnavailable = true;
+    logger.warn('Xvoix : paquet msedge-tts absent, voix Google de repli. Installe-le avec : npm install msedge-tts');
+    return null;
+  }
+
+  const { MsEdgeTTS, OUTPUT_FORMAT } = mod;
+  for (const voice of VOICE_CONFIG.names) {
+    try {
+      const tts = new MsEdgeTTS();
+      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      const result = await tts.toStream(text, prosody);
+      const audio = await readAudioStream(result);
+      try {
+        tts.close?.();
+      } catch {}
+      if (audio && audio.length > 500) return audio;
+    } catch (error) {
+      logger.warn({ error: error?.message, voice }, 'Xvoix : voix Edge indisponible, essai suivant.');
     }
   }
-  if (current) chunks.push(current.trim());
-  return chunks.slice(0, 5);
+  return null;
 }
 
-async function synthesizeFemaleFrenchAudio(text) {
-  const chunks = splitVoiceChunks(text, 190);
-  if (!chunks.length) return null;
+async function synthesizeSegment(segment) {
+  const signed = n => `${n >= 0 ? '+' : ''}${Math.round(n)}`;
+  const edge = await synthesizeEdgeSegment(segment.text, {
+    rate: `${signed(segment.rate)}%`,
+    pitch: `${signed(segment.pitch)}Hz`
+  });
+  if (edge) return edge;
 
-  const buffers = [];
-  for (const chunk of chunks) {
-    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunk)}&tl=fr&client=tw-ob`;
-    const res = await axios.get(url, {
-      responseType: 'arraybuffer',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-      },
-      timeout: 15000
-    });
-    buffers.push(Buffer.from(res.data));
-  }
-  return Buffer.concat(buffers);
+  // Repli : voix Google (moins naturelle)
+  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(segment.text.slice(0, 190))}&tl=fr&client=tw-ob`;
+  const res = await axios.get(url, {
+    responseType: 'arraybuffer',
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    timeout: 15000
+  });
+  return Buffer.from(res.data);
 }
 
-async function convertMp3BufferToOggOpus(mp3Buffer) {
+// Assemble les segments avec des silences naturels et encode en note vocale WhatsApp (OGG/Opus)
+async function assembleVoiceNote(parts) {
   const { execFile } = await import('child_process');
   const { promisify } = await import('util');
   const run = promisify(execFile);
@@ -6363,73 +6547,125 @@ async function convertMp3BufferToOggOpus(mp3Buffer) {
   } catch {}
 
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const inPath = path.join(os.tmpdir(), `xvoix_in_${stamp}.mp3`);
-  const outPath = path.join(os.tmpdir(), `xvoix_out_${stamp}.ogg`);
+  const inPaths = parts.map((_, i) => path.join(os.tmpdir(), `xvoix_${stamp}_${i}.mp3`));
+  const outPath = path.join(os.tmpdir(), `xvoix_${stamp}.ogg`);
 
   try {
-    await fs.promises.writeFile(inPath, mp3Buffer);
+    await Promise.all(parts.map((p, i) => fs.promises.writeFile(inPaths[i], p.buffer)));
+
+    const filters = parts
+      .map(
+        (p, i) =>
+          `[${i}:a]aresample=24000,aformat=channel_layouts=mono,apad=pad_dur=${(Math.max(0, p.pauseMs) / 1000).toFixed(2)}[a${i}]`
+      )
+      .join(';');
+    const concat = `${parts.map((_, i) => `[a${i}]`).join('')}concat=n=${parts.length}:v=0:a=1[out]`;
+
     await run(
       ffmpegBin,
       [
         '-y',
-        '-i',
-        inPath,
+        ...inPaths.flatMap(p => ['-i', p]),
+        '-filter_complex',
+        `${filters};${concat}`,
+        '-map',
+        '[out]',
         '-c:a',
         'libopus',
         '-b:a',
         '48k',
         '-vbr',
         'on',
-        '-compression_level',
-        '10',
         '-application',
         'voip',
         outPath
       ],
-      { timeout: 25000 }
+      { timeout: 40000 }
     );
+
     const ogg = await fs.promises.readFile(outPath);
     return ogg.length ? ogg : null;
   } finally {
-    fs.promises.unlink(inPath).catch(() => {});
-    fs.promises.unlink(outPath).catch(() => {});
+    for (const p of [...inPaths, outPath]) fs.promises.unlink(p).catch(() => {});
   }
 }
 
-async function sendVoiceReply(jid, text, quoted = null) {
+async function sendVoiceReply(jid, text, quoted = null, options = {}) {
   try {
-    const mp3Buffer = await synthesizeFemaleFrenchAudio(text);
-    if (!mp3Buffer || !mp3Buffer.length) {
-      return sendReply(jid, text, quoted);
+    await sock?.sendPresenceUpdate('recording', jid).catch(() => {});
+  } catch {}
+
+  try {
+    const { segments, truncated } = splitSpeechSegments(text, { sing: Boolean(options.sing) });
+    if (!segments.length) return sendReply(jid, text, quoted);
+
+    const parts = new Array(segments.length);
+    for (let i = 0; i < segments.length; i += 3) {
+      const slice = segments.slice(i, i + 3);
+      const buffers = await Promise.all(slice.map(seg => synthesizeSegment(seg)));
+      buffers.forEach((buffer, k) => {
+        parts[i + k] = { buffer, pauseMs: segments[i + k].pause };
+      });
     }
 
-    const oggBuffer = await convertMp3BufferToOggOpus(mp3Buffer);
-    if (oggBuffer) {
-      await sock.sendMessage(
-        jid,
-        {
-          audio: oggBuffer,
-          mimetype: 'audio/ogg; codecs=opus',
-          ptt: true
-        },
-        quoted ? { quoted } : {}
-      );
-      return;
-    }
+    const ogg = await assembleVoiceNote(parts);
+    if (!ogg) throw new Error('Encodage audio impossible.');
 
     await sock.sendMessage(
       jid,
-      {
-        audio: mp3Buffer,
-        mimetype: 'audio/mpeg',
-        ptt: true
-      },
+      { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true },
       quoted ? { quoted } : {}
     );
+
+    // Réponse longue lue en partie : le texte complet suit
+    if (truncated && options.fullTextIfCut) await sendReply(jid, text, quoted);
   } catch (error) {
     logger.warn({ error: error?.message }, 'Xvoix : synthèse vocale échouée, repli texte.');
     await sendReply(jid, text, quoted);
   }
+}
+
+// Demandes que Sitri-Nel exécute d'elle-même, en vocal : chanter, imiter, dire ou crier quelque chose
+function detectVoiceIntent(text) {
+  const t = normalizeLoose(text);
+  if (!t) return null;
+  if (/\b(chante|chantes|chanter|chantez|fredonne|fredonnes|fredonner)\b/.test(t)) return 'sing';
+  if (/\b(miaule|miaules|miauler|miaou|aboie|aboies|aboyer|ronronne|ronronner|hurle|hurler|imite|imites|imiter|imitation)\b/.test(t)) {
+    return 'imitate';
+  }
+  if (
+    /^(dis|dire|prononce|prononcer|crie|crier|parle)\b/.test(t) ||
+    /\b(en vocal|note vocale|message vocal|a voix haute|avec ta voix|en audio)\b/.test(t)
+  ) {
+    return 'say';
+  }
+  return null;
+}
+
+async function handleVoiceIntent(jid, message, sender, prompt, intent) {
+  const instructions = {
+    sing:
+      `On te demande : « ${prompt} ». Chante-lui pour de vrai, en personnage : 2 à 4 courtes lignes, une par ligne, sans guillemets, avec des ~ pour allonger les notes. ` +
+      `Ne recopie JAMAIS les paroles d'une chanson existante (même un couplet) : écris des paroles ORIGINALES dans l'ambiance de la chanson demandée, ou chante une comptine du domaine public. ` +
+      `Ne dis pas que tu ne peux pas chanter, ne te justifie pas, ne commente pas : donne seulement les lignes à chanter.`,
+    imitate:
+      `On te demande : « ${prompt} ». Fais-le tout de suite, en personnage, comme une fille joueuse et expressive : écris EXACTEMENT ce que tu dis à voix haute ` +
+      `(onomatopées écrites comme « miaou ! », cris, bruits), 1 à 3 phrases courtes, sans commentaire ni explication, sans dire que tu es une IA ou que tu ne peux pas.`,
+    say:
+      `On te demande : « ${prompt} ». Réponds comme si tu parlais à voix haute : naturel, expressif, 1 à 4 phrases courtes, sans markdown. ` +
+      `Si on te demande de dire ou de crier un mot ou une phrase précise (par exemple « Bankai »), dis-la exactement, avec du ton, sans commentaire ni justification.`
+  }[intent];
+
+  let reply = '';
+  try {
+    reply = await askGroq(instructions, jid, { senderJid: sender, pushName: message?.pushName || '' });
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Xvoix : réponse vocale impossible, repli texte.');
+    await handleAICommand(jid, message, sender, 'chat', prompt);
+    return;
+  }
+
+  await sendVoiceReply(jid, reply, message, { sing: intent === 'sing', fullTextIfCut: intent === 'say' });
 }
 
 async function handleAICommand(jid, message, sender, command, args) {
@@ -6615,7 +6851,7 @@ async function handleMediaCommand(jid, message, command, args) {
   }
 
   if (command === 'play' || command === 'video') {
-    await handlePlayOrVideoCommand(jid, message, command, args);
+    await multimediaNotIntegrated(jid, message, command);
     return true;
   }
 
@@ -7315,6 +7551,29 @@ function stripSubtitles(text = '') {
     .trim();
 }
 
+// « pas Rome », « Rome ou Paris » : une réponse niée ou hésitante n'est pas une réponse
+const QUIZ_HEDGE_WORDS = new Set(['pas', 'non', 'jamais', 'ni', 'aucun', 'aucune', 'ou']);
+
+function isHedgedAnswer(submitted, expectedTexts = []) {
+  const subWords = normalizeLoose(submitted).split(' ').filter(Boolean);
+  if (!subWords.some(w => QUIZ_HEDGE_WORDS.has(w))) return false;
+  const expectedWords = new Set(expectedTexts.flatMap(t => normalizeLoose(t).split(' ')));
+  return subWords.some(w => QUIZ_HEDGE_WORDS.has(w) && !expectedWords.has(w));
+}
+
+// Variantes proposées par l'IA : on garde seulement celles qui sont de vraies variantes
+function cleanQuizAlts(alts, question = '') {
+  const questionTokens = new Set(significantTokens(question));
+  return (Array.isArray(alts) ? alts : [])
+    .map(a => String(a || '').trim())
+    .filter(a => {
+      const tokens = significantTokens(a);
+      if (!tokens.length || a.length < 3 || a.length > 60) return false;
+      return tokens.some(t => !questionTokens.has(t));
+    })
+    .slice(0, 8);
+}
+
 function isQuizAnswerCorrect(submitted, question) {
   const sub = normalizeLoose(submitted);
   if (!sub) return false;
@@ -7331,6 +7590,8 @@ function isQuizAnswerCorrect(submitted, question) {
   }
 
   const candidates = [...new Set(expanded.map(normalizeLoose).filter(Boolean))];
+
+  if (isHedgedAnswer(submitted, candidates)) return false;
 
   for (const cand of candidates) {
     if (sub === cand || fuzzyEqual(sub, cand)) return true;
@@ -7439,7 +7700,7 @@ Règles :
 - Personnage d'une œuvre : accepte le prénom, le nom de famille ou le nom d'usage seul quand il désigne ce personnage de façon unique parmi les personnages connus de l'œuvre (ex. « Gojo », « Isagi », « Uzui », « Urahara »). REFUSE le nom de famille seul quand d'autres membres connus de la famille le portent (ex. « Uchiha » pour Sasuke, « Elric », « Zoldyck »).
 - Personne réelle : accepte le nom de famille, le nom complet ou le nom d'usage universel (« Napoléon » pour Napoléon Bonaparte ; « de Vinci » ou « da Vinci » pour Léonard de Vinci) ; REFUSE un prénom seul qui n'identifie pas la personne (ex. « Léonard »).
 - Question d'explication : accepte si l'idée essentielle est présente, même avec d'autres mots ou de façon approximative.
-- REFUSE si c'est hors sujet, faux, trop vague ou si cela désigne autre chose.
+- REFUSE si c'est hors sujet, faux, trop vague ou si cela désigne autre chose. REFUSE aussi si le joueur nie, hésite entre plusieurs réponses (« X ou Y ») ou en propose plusieurs. En cas de doute, REFUSE.
 Réponds en JSON : {"correct": true} ou {"correct": false}`,
       60,
       0
@@ -7655,7 +7916,7 @@ const QUIZ_BANK_MULTIVERS = {
     ['Vinland Saga', "Comment s'appelle le père de Thorfinn ?", "Thors", ["Thors Snorresson"]],
     ['Blue Lock', "Comment s'appelle l'entraîneur à l'origine du projet ?", "Jinpachi Ego", ["Ego", "Ego Jinpachi"]],
     ['Détective Conan', "Quel est le vrai nom d'Ai Haibara ?", "Shiho Miyano", ["Shiho", "Miyano Shiho", "Sherry"]],
-    ['Yu-Gi-Oh!', "Comment s'appelle le pharaon dont l'esprit habite le Puzzle du Millenium ?", "Atem", ["Yami Yugi", "Atem Yami Yugi", "Pharaon Atem", "Yami"]],
+    ['Yu-Gi-Oh!', "Comment s'appelle le pharaon dont l'esprit habite le Puzzle du Millenium ?", "Atem", ["Yami Yugi", "Atem Yami Yugi", "Pharaon Atem"]],
     ['Sailor Moon', "Quel est le vrai nom de Tuxedo Mask ?", "Mamoru Chiba", ["Mamoru", "Chiba Mamoru", "Endymion", "Darien Shields"]]
   ]
 };
@@ -8046,7 +8307,7 @@ Réponds en JSON : {"questions":[{"type":"nom|court","person":false,"usual":"","
         }
 
         const answerType = ['nom', 'court', 'explication'].includes(item?.type) ? item.type : 'court';
-        let alts = Array.isArray(item?.alts) ? item.alts.map(String).slice(0, 12) : [];
+        let alts = cleanQuizAlts(item?.alts, question);
         const person = category === 'cg' && item?.person === true;
 
         if (person) {
@@ -8901,7 +9162,12 @@ async function handleAutoQuizMessage(jid, message, text, sender) {
 
     // Réponses non reconnues d'emblée (traductions VO/VF/VOSTFR, formulations différentes) :
     // l'arbitre IA lit et analyse chaque réponse
-    if ((q.type === 'text' || q.type === 'image') && trimmed.length >= 3 && (session.judging || 0) < 4) {
+    if (
+      (q.type === 'text' || q.type === 'image') &&
+      trimmed.length >= 3 &&
+      (session.judging || 0) < 4 &&
+      !isHedgedAnswer(trimmed, [q.answer, ...(q.alts || [])])
+    ) {
       if (session.judgeCacheFor !== q) {
         session.judgeCacheFor = q;
         session.judgeCache = new Set();
@@ -9067,10 +9333,10 @@ const KNOWN_COMMANDS = new Set([
   'img', 'play', 'video', 's', 'v', 'xi', 'reveal',
   'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'kick', 'add', 'annonce', 'clear',
   'on', 'off', 'restart', 'upt', 'menu', 'models',
-  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'voix', 'firewall'
+  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'voix', 'firewall', 'block', 'unblock'
 ]);
 
-const COMMAND_ALIASES = { parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
+const COMMAND_ALIASES = { bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
 
 async function processCommand(message) {
   const jid = message?.key?.remoteJid;
@@ -9139,12 +9405,15 @@ async function processCommand(message) {
         }
         if (CONFIG.groqKey) {
           const cleanPrompt = text.replace(/^sitri[- ]?nel[\s,:-]*/i, '').trim() || 'Salut Sitri-Nel !';
-          if (voiceReplyChats.has(jid)) {
+          const voiceIntent = detectVoiceIntent(cleanPrompt);
+          if (voiceIntent) {
+            await handleVoiceIntent(jid, message, sender, cleanPrompt, voiceIntent);
+          } else if (voiceReplyChats.has(jid)) {
             const rawReply = await askGroq(cleanPrompt, jid, {
               senderJid: sender,
               pushName: message?.pushName || ''
             });
-            await sendVoiceReply(jid, rawReply, message);
+            await sendVoiceReply(jid, rawReply, message, { fullTextIfCut: true });
           } else {
             await handleAICommand(jid, message, sender, 'chat', cleanPrompt);
           }
@@ -9199,6 +9468,55 @@ async function processCommand(message) {
       await sendReply(jid, '⚠️ *Pare-feu Anti-Ban DÉSACTIVÉ*\nLe bot envoie sans pause : risque de bannissement plus élevé.', message);
     } else {
       await sendReply(jid, firewallStatusText(), message);
+    }
+    return;
+  }
+
+  if (command === 'block' || command === 'unblock') {
+    if (!ownerCommand) {
+      await sendReply(jid, '⛔ Cette commande est réservée à KAY≈DEN.', message);
+      return;
+    }
+
+    let target = getKickTargetJid(message, args);
+    const privateChat = !target && !isGroupJid(jid);
+    if (privateChat) target = jid;
+
+    if (!target) {
+      await sendReply(
+        jid,
+        'Réponds au message de la personne, mentionne-la (@) ou écris son numéro : Xblock 229XXXXXXXX\n(en privé, Xblock bloque la personne avec qui tu discutes)',
+        message
+      );
+      return;
+    }
+
+    if (isBotParticipant(target) || isOwner(target)) {
+      await sendReply(jid, '⛔ Impossible de bloquer ce compte.', message);
+      return;
+    }
+
+    const blocking = command === 'block';
+
+    // En privé, on confirme AVANT de bloquer (après, le message ne partirait plus)
+    if (privateChat && blocking) {
+      await sendReply(jid, '🚫 Contact bloqué. Pense aussi à le signaler dans WhatsApp (Signaler) pour que WhatsApp puisse agir sur son compte.', message);
+    }
+
+    try {
+      await sock.updateBlockStatus(target, blocking ? 'block' : 'unblock');
+      if (!(privateChat && blocking)) {
+        await sendReply(
+          jid,
+          blocking
+            ? '🚫 Contact bloqué : il ne peut plus écrire au bot. Pense aussi à le signaler dans WhatsApp (Signaler) pour que WhatsApp puisse agir sur son compte.'
+            : '✅ Contact débloqué.',
+          message
+        );
+      }
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Xblock : échec.');
+      await sendReply(jid, '⚠️ WhatsApp n’a pas pu exécuter le blocage pour ce contact.', message);
     }
     return;
   }

@@ -7795,37 +7795,507 @@ function buildBankQuestion(category, row) {
   };
 }
 
-// Choisit EXACTEMENT le nombre de questions demandé : d'abord celles jamais posées,
-// une seule question par univers pour Multivers, jamais deux fois la même réponse.
+function bankQuestionTexts(category, level) {
+  const bank = (category === 'multivers' ? QUIZ_BANK_MULTIVERS : QUIZ_BANK_CG)[level] || [];
+  return bank.map(row => (category === 'multivers' ? row[1] : row[0]));
+}
+
+// Choisit EXACTEMENT le nombre de questions demandé, sans aucune attente :
+// banque vérifiée à la main d'abord, puis questions de la réserve (générées et relues par l'IA en arrière-plan).
+// Questions jamais posées en priorité ; une seule question par univers pour Multivers.
 async function prepareBankQuizQuestions(session) {
   const category = session.category;
   const level = session.level || 'moyen';
   const bank = (category === 'multivers' ? QUIZ_BANK_MULTIVERS : QUIZ_BANK_CG)[level] || [];
   const history = await loadQuizHistory(category);
 
-  const all = bank.map(row => buildBankQuestion(category, row));
-  const fresh = shuffleInPlace(all.filter(q => !history.keys.has(q.histKeys[0].key)));
-  const seen = shuffleInPlace(all.filter(q => history.keys.has(q.histKeys[0].key)));
-  const ordered = [...fresh, ...seen];
+  markQuizReserveDemand(category, level).catch(() => {});
+
+  const fromBank = bank.map(row => buildBankQuestion(category, row));
+  const fromReserve = [];
+  for (const row of await quizReserveRows(category, level)) {
+    try {
+      const q = JSON.parse(String(row.payload));
+      if (q?.question && q?.answer) fromReserve.push(q);
+    } catch {}
+  }
+
+  const isFresh = q => !history.keys.has(`q:${normalizeLoose(q.question)}`);
+  const ordered = [
+    ...shuffleInPlace(fromBank.filter(isFresh)),
+    ...shuffleInPlace(fromReserve.filter(isFresh)),
+    ...shuffleInPlace(fromBank.filter(q => !isFresh(q))),
+    ...shuffleInPlace(fromReserve.filter(q => !isFresh(q)))
+  ];
 
   const picked = [];
   const usedUnivers = new Set();
   const usedAnswers = new Set();
+  const usedQuestions = new Set();
 
   for (const q of ordered) {
     if (picked.length >= session.total) break;
-    const topic = normalizeLoose(q.univers);
+    const topic = normalizeLoose(q.univers || '');
     const answerKey = normalizeLoose(q.answer);
-    if (category === 'multivers' && usedUnivers.has(topic)) continue;
-    if (usedAnswers.has(answerKey)) continue;
+    const questionKey = normalizeLoose(q.question);
+    if (category === 'multivers' && topic && usedUnivers.has(topic)) continue;
+    if (usedAnswers.has(answerKey) || usedQuestions.has(questionKey)) continue;
     usedUnivers.add(topic);
     usedAnswers.add(answerKey);
+    usedQuestions.add(questionKey);
     picked.push(q);
   }
 
   return shuffleInPlace(picked);
 }
 
+// Relecture : on écarte les questions douteuses, ambiguës, fausses ou hors niveau.
+// Une question non validée est ÉCARTÉE (jamais posée "au cas où").
+async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers') {
+  if (!list.length) return list;
+
+  const levelRule = quizLevelInstruction(category, level);
+
+  const attempt = async () => {
+    const questions = list
+      .map((q, i) => `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question}`)
+      .join('\n');
+
+    // Le modèle répond lui-même SANS voir la réponse proposée, puis on compare
+    const independent = await groqJson(
+      `Réponds de façon brève et exacte à chacune de ces questions de quiz. Si tu n'es pas certain, mets "?".
+
+${questions}
+
+Réponds en JSON : {"items":[{"n":1,"answer":"..."}]}`,
+      1500,
+      0
+    );
+
+    const given = new Map();
+    for (const item of independent?.items || []) given.set(Number(item?.n), String(item?.answer || '').trim());
+
+    const rows = list
+      .map(
+        (q, i) =>
+          `${i + 1}. Question : ${q.question} | Réponse proposée : ${q.answer} | Réponse indépendante : ${given.get(i + 1) || '?'}`
+      )
+      .join('\n');
+
+    const verdict = await groqJson(
+      `Tu es relecteur exigeant d'un quiz. Pour chaque ligne, réponds :
+- "same" : true si les deux réponses désignent la même chose (même écrites autrement : VO/VF, transcription, forme courte) ;
+- "ok" : true seulement si la réponse proposée est EXACTE selon l'œuvre originale ou les faits établis ; si tout ce que la question affirme (liens de parenté, rôles, événements, chronologie) est vrai ; si la situation décrite existe vraiment ; si UNE SEULE réponse est possible (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps) ; et si la question est claire, non ambiguë, compréhensible seule et correctement écrite en français ;
+- "lvl" : false SEULEMENT si la question est clairement hors du niveau demandé (trop facile ou trop difficile) — niveau demandé : ${levelRule}. Sinon true.
+Au moindre doute sur l'exactitude, mets ok = false. Si la réponse indépendante est "?", juge avec tes propres connaissances et sois très prudent.
+
+${rows}
+
+Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,"lvl":true}]}`,
+      1500,
+      0
+    );
+
+    return { verdict, given };
+  };
+
+  let result = null;
+  for (let i = 0; i < 2 && !result; i++) {
+    try {
+      result = await attempt();
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Sitri~Quiz : relecture des questions impossible.');
+      if (i === 0) await sleep(2500);
+    }
+  }
+
+  // Relecture impossible = on n'accepte rien (pas de question non vérifiée)
+  if (!result) return [];
+
+  const byN = new Map();
+  for (const item of result.verdict?.items || []) byN.set(Number(item?.n), item);
+  if (!byN.size) return [];
+
+  return list.filter((q, i) => {
+    const v = byN.get(i + 1);
+    if (!v) return false;
+    const independentAnswer = result.given.get(i + 1);
+    const agrees =
+      v.same === true ||
+      Boolean(independentAnswer && independentAnswer !== '?' && isQuizAnswerCorrect(independentAnswer, q));
+    const ok = v.ok === true || v.ok === 'true';
+    return agrees && ok && v.lvl !== false;
+  });
+}
+
+function quizLevelInstruction(category, level) {
+  if (category === 'multivers') {
+    if (level === 'facile') {
+      return "niveau FACILE : un fan qui a regardé l'anime répond sans réfléchir (personnage principal, village/lieu célèbre, technique ou événement emblématique, début de l'histoire). Exemple de difficulté (ne le reprends pas) : « Dans Naruto, comment s'appelle le village caché d'où vient Naruto ? »";
+    }
+    if (level === 'eleve') {
+      return "niveau ÉLEVÉ : fan confirmé ; détails précis d'un arc, personnage secondaire, cause ou conséquence d'un événement, règle du système de pouvoirs. Difficile mais toujours canonique, vérifiable et équitable. Exemple de difficulté (ne le reprends pas) : « Dans Hunter x Hunter, quel type de Nen maîtrise Gon ? »";
+    }
+    return "niveau MOYEN : niveau fan ; jamais une question que quelqu'un ayant vu quelques épisodes saurait (pas de « qui est le héros de… »), mais rien d'impossible ; noms de techniques, causes, personnages secondaires importants, déroulement d'arcs. Exemple de difficulté (ne le reprends pas) : « Dans Demon Slayer, quel souffle Tanjiro utilise-t-il au début de son entraînement ? »";
+  }
+
+  if (level === 'facile') {
+    return "niveau FACILE : culture de base que presque tout le monde connaît (capitales de pays très célèbres, planètes, animaux, couleurs, formes, drapeaux, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
+  }
+  if (level === 'eleve') {
+    return "niveau ÉLEVÉ : pour passionnés de culture générale ; histoire précise, littérature, sciences, géographie moins connue, mais réponse unique et incontestable. Exemple de difficulté (ne le reprends pas) : « Quel traité de 1648 a mis fin à la guerre de Trente Ans ? »";
+  }
+  return "niveau MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
+}
+
+async function generateTextQuizQuestions(category, total, level = 'moyen', onProgress = null, opts = {}) {
+  const questions = [];
+  const usedTopics = [];
+  const usedAnswers = new Set();
+  const history = await loadQuizHistory(category);
+  pruneQuizHistory(category).catch(() => {});
+
+  const startedAt = Date.now();
+  const budgetMs = opts.budgetMs || 120 * 1000; // temps maximum de recherche en direct
+  const excludeKeys = new Set((opts.exclude || []).map(q => normalizeLoose(q)));
+  const maxAttempts = Math.max(20, Math.ceil(total * 1.3));
+  let attempts = 0;
+  let failures = 0;
+  let progressSent = false;
+
+  while (questions.length < total && attempts < maxAttempts && Date.now() - startedAt < budgetMs) {
+    attempts++;
+    const remaining = total - questions.length;
+    const need = Math.min(8, remaining + 3); // on en demande plus : la relecture en écarte une partie
+    const recent = [...questions.map(q => q.question), ...(opts.exclude || []).slice(-15), ...history.recent].slice(0, 40).join(' | ') || 'aucune';
+
+    const prompt =
+      category === 'multivers'
+        ? `Tu animes un quiz entre fans d'animés et de mangas sur WhatsApp. Génère exactement ${need} questions en français.
+
+Ton et formulation :
+- écris comme un fan qui lance une question à ses potes : naturel, décontracté, phrases simples et fluides (pas de style scolaire, pas de ton robotique) ;
+- utilise la terminologie française courante de la VF/VOSTFR (ex. « souffle » et non « respiration » pour Demon Slayer) ;
+- la question doit être complète, claire et compréhensible seule, sans sous-entendu ni référence floue ; cite les noms et la situation utiles.
+
+Niveau : ${quizLevelInstruction('multivers', level)} ;
+- environ la moitié de questions de COMPRÉHENSION DE L'HISTOIRE (pourquoi, comment, dans quel but, quelle conséquence), l'autre moitié de questions factuelles précises.
+
+Fiabilité (très important) :
+- UNE seule question par univers dans ce lot : chaque question porte sur un anime/manga DIFFÉRENT ;
+- uniquement des faits de l'œuvre originale (canon) : jamais de théorie de fans, de classement de puissance, de numéro d'épisode/chapitre ni de date de sortie ;
+- ne pose que des questions dont tu es absolument certain de la réponse ; au moindre doute, change de sujet ;
+- UNE seule réponse attendue : jamais de question à double volet ;
+- la réponse ne doit pas apparaître dans la question.
+
+Champ "type" :
+- "nom" : la réponse est un nom propre (personnage, technique, lieu...) ;
+- "court" : réponse de 1 à 4 mots qui n'est pas un nom propre ;
+- "explication" : réponse d'une phrase courte (15 mots maximum) ; mets dans "keypoints" les 1 à 3 idées essentielles à retrouver.
+Champ "alts" : toutes les façons acceptables de répondre (VO, VF, VOSTFR, anglais, romaji, prénom seul ou nom de famille unique).
+Univers déjà utilisés dans ce quiz : ${usedTopics.slice(-20).join(', ') || 'aucun'}.
+Questions déjà posées (interdites) : ${recent}.
+Réponds en JSON : {"questions":[{"univers":"nom de l'anime/manga","type":"nom|court|explication","question":"...","answer":"...","alts":["..."],"keypoints":["..."]}]}`
+        : `Tu animes un quiz de culture générale entre potes sur WhatsApp. Génère exactement ${need} questions en français.
+Règles :
+- écris naturellement, comme un humain qui pose la question à l'oral (simple, fluide, décontracté) ;
+- sujets variés (géographie, histoire, sciences, arts, littérature, sport, nature, technologie) : pas deux questions sur le même sujet dans le lot ;
+- ${quizLevelInstruction('cg', level)} ; question complète, claire et compréhensible seule ;
+- réponse courte (1 à 4 mots), précise et incontestable ;
+- INTERDIT : records ou « le plus… » contestables, chiffres qui changent (population, classements), actualité, « qui est l'actuel… », questions à plusieurs réponses possibles, questions piégeuses ;
+- ne pose que des questions dont tu es absolument certain de la réponse, n'invente rien ;
+- la réponse ne doit pas apparaître dans la question.
+Champ "type" : "nom" (nom propre) ou "court" (autre réponse courte).
+Champ "person" : true si la réponse est le nom d'une personne.
+Champ "usual" : nom d'usage universel si différent du nom de famille (ex : "Napoléon"), sinon "".
+Champ "alts" : variantes, traductions ou nom de famille seul si personne (jamais le prénom seul).
+Questions déjà posées (interdites) : ${recent}.
+Réponds en JSON : {"questions":[{"type":"nom|court","person":false,"usual":"","question":"...","answer":"...","alts":["..."]}]}`;
+
+    try {
+      const data = await groqJson(prompt, 3500, 0.65);
+      const list = Array.isArray(data.questions) ? data.questions : [];
+      const batch = [];
+
+      for (const item of list) {
+        const question = String(item?.question || '').trim();
+        const answer = String(item?.answer || '').trim();
+        if (!question || !answer || answer.length > 140) continue;
+        if (answer.length > 3 && normalizeLoose(question).includes(normalizeLoose(answer))) continue;
+
+        const key = normalizeLoose(question);
+        if (excludeKeys.has(key)) continue;
+        if (questions.some(q => normalizeLoose(q.question) === key)) continue;
+        if (batch.some(q => normalizeLoose(q.question) === key)) continue;
+
+        const qKey = `q:${key}`;
+        const answerKey = normalizeLoose(answer);
+
+        // Une même réponse ne revient pas deux fois dans le même quiz
+        if (usedAnswers.has(answerKey) || batch.some(q => normalizeLoose(q.answer) === answerKey)) continue;
+
+        // Historique : on évite les questions déjà posées. Pour le multivers on évite aussi
+        // la même réponse dans le même univers ; en culture générale la même réponse
+        // (ex. « Paris ») peut revenir avec une autre question.
+        const aKey = `a:${normalizeLoose(item?.univers || '')}|${answerKey}`;
+        if (history.keys.has(qKey)) continue;
+        if (category === 'multivers' && history.keys.has(aKey)) continue;
+
+        let univers = '';
+        if (category === 'multivers') {
+          univers = String(item?.univers || '').trim();
+          const topic = normalizeLoose(univers);
+          if (topic && usedTopics.includes(topic) && attempts <= 8) continue;
+          if (topic && !usedTopics.includes(topic)) usedTopics.push(topic);
+        }
+
+        const answerType = ['nom', 'court', 'explication'].includes(item?.type) ? item.type : 'court';
+        let alts = Array.isArray(item?.alts) ? item.alts.map(String).slice(0, 12) : [];
+        const person = category === 'cg' && item?.person === true;
+
+        if (person) {
+          const tokens = significantTokens(answer);
+          if (tokens.length >= 2) {
+            alts = alts.filter(a => normalizeLoose(a) !== tokens[0]);
+            const last = tokens[tokens.length - 1];
+            if (!alts.some(a => significantTokens(a).includes(last))) alts.push(last);
+          }
+          const usual = String(item?.usual || '').trim();
+          if (usual && usual.length <= 30) alts.push(usual);
+        }
+
+        batch.push({
+          type: 'text',
+          answerType,
+          person,
+          univers,
+          question,
+          answer,
+          alts,
+          keypoints: Array.isArray(item?.keypoints) ? item.keypoints.map(String).slice(0, 4) : [],
+          histKeys: [
+            { key: qKey, label: question },
+            { key: aKey, label: '' }
+          ]
+        });
+      }
+
+      // Relecture : seules les questions validées (exactes + bon niveau) sont gardées
+      const verified = await verifyQuizQuestions(batch, level, category);
+      for (const q of verified) {
+        if (questions.length >= total) break;
+        questions.push(q);
+        usedAnswers.add(normalizeLoose(q.answer));
+      }
+
+      failures = 0;
+
+      if (!progressSent && onProgress && questions.length >= Math.ceil(total / 2) && questions.length < total) {
+        progressSent = true;
+        try {
+          onProgress(questions.length, total);
+        } catch {}
+      }
+    } catch (error) {
+      failures++;
+      lastQuizGenerationError = `Groq : ${String(error?.response?.data?.error?.message || error?.message || error).slice(0, 150)}`;
+      logger.warn({ error: error?.message }, 'Sitri~Quiz : génération de questions échouée.');
+      await sleep(Math.min(10000, 2000 * failures)); // on laisse respirer l'API (limite de débit)
+    }
+  }
+
+
+  return questions.slice(0, total);
+}
+
+// ─── RÉSERVE DE QUESTIONS DÉJÀ RELUES ───
+// Le bot prépare des questions vérifiées en arrière-plan : au lancement d'un quiz,
+// elles sont prêtes tout de suite. Seules les catégories/niveaux déjà joués sont réapprovisionnés.
+
+const QUIZ_RESERVE_TARGET = 60;
+const QUIZ_RESERVE_DAILY_BATCHES = 20; // plafond par jour pour ménager le quota Groq
+let quizReserveDay = '';
+let quizReserveDayCount = 0;
+
+// QUIZ_AI=0 dans les variables désactive la génération IA (la banque intégrée suffit alors)
+function quizAiDisabled() {
+  return cleanEnv(process.env.QUIZ_AI) === '0';
+}
+
+function quizReserveDailyBatches() {
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== quizReserveDay) {
+    quizReserveDay = day;
+    quizReserveDayCount = 0;
+  }
+  return quizReserveDayCount;
+}
+const QUIZ_RESERVE_BATCH = 8;
+const quizReserveDemand = new Set();
+let quizLiveGenerations = 0;
+let quizReserveBusy = false;
+let quizReserveWorkerStarted = false;
+let quizReserveFailStreak = 0;
+
+async function markQuizReserveDemand(category, level) {
+  const key = `${category}:${level}`;
+  if (quizReserveDemand.has(key)) return;
+  quizReserveDemand.add(key);
+  try {
+    await executeDbWithRetry({
+      sql: `INSERT INTO bot_flags (key, value) VALUES (?, '1')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      args: [`qres:${key}`]
+    });
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Réserve quiz : demande non enregistrée.');
+  }
+}
+
+async function loadQuizReserveDemand() {
+  try {
+    const res = await executeDbWithRetry({ sql: "SELECT key FROM bot_flags WHERE key LIKE 'qres:%'", args: [] });
+    for (const row of res.rows || []) quizReserveDemand.add(String(row.key).slice(5));
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Réserve quiz : lecture impossible.');
+  }
+}
+
+async function quizReserveRows(category, level) {
+  try {
+    const res = await executeDbWithRetry({
+      sql: 'SELECT id, payload FROM quiz_reserve WHERE category = ? AND level = ? ORDER BY id ASC',
+      args: [category, level]
+    });
+    return res.rows || [];
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Réserve quiz : lecture impossible.');
+    return [];
+  }
+}
+
+async function quizReserveAdd(category, level, questions) {
+  for (const q of questions) {
+    try {
+      await executeDbWithRetry({
+        sql: 'INSERT INTO quiz_reserve (category, level, payload, created_at) VALUES (?, ?, ?, ?)',
+        args: [category, level, JSON.stringify(q), Date.now()]
+      });
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Réserve quiz : question non enregistrée.');
+    }
+  }
+}
+
+// Retire de la réserve jusqu'à `count` questions jamais posées
+async function quizReserveTake(category, level, count, history) {
+  const out = [];
+  const usedKeys = new Set();
+  const usedAnswers = new Set();
+  const toDelete = [];
+
+  for (const row of await quizReserveRows(category, level)) {
+    if (out.length >= count) break;
+    toDelete.push(row.id);
+
+    let q = null;
+    try {
+      q = JSON.parse(String(row.payload));
+    } catch {
+      continue;
+    }
+    if (!q?.question || !q?.answer) continue;
+
+    const key = `q:${normalizeLoose(q.question)}`;
+    const answerKey = normalizeLoose(q.answer);
+    if (history.keys.has(key) || usedKeys.has(key) || usedAnswers.has(answerKey)) continue;
+
+    usedKeys.add(key);
+    usedAnswers.add(answerKey);
+    out.push(q);
+  }
+
+  for (const id of toDelete) {
+    await executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve WHERE id = ?', args: [id] }).catch(() => {});
+  }
+  return out;
+}
+
+// Retourne 'ok' (des questions ajoutées), 'full' (rien à faire) ou 'fail'
+async function refillQuizReserveOnce() {
+  if (
+    quizReserveBusy ||
+    quizLiveGenerations > 0 ||
+    !CONFIG.groqKey ||
+    quizAiDisabled() ||
+    quizReserveDailyBatches() >= QUIZ_RESERVE_DAILY_BATCHES
+  ) {
+    return 'full';
+  }
+  quizReserveBusy = true;
+
+  try {
+    let best = null;
+    for (const key of quizReserveDemand) {
+      const [category, level] = key.split(':');
+      if (!AUTO_QUIZ_LEVELS[level] || !['multivers', 'cg'].includes(category)) continue;
+      const count = (await quizReserveRows(category, level)).length;
+      if (count < QUIZ_RESERVE_TARGET && (!best || count < best.count)) best = { category, level, count };
+    }
+    if (!best) return 'full';
+
+    const existing = [];
+    for (const row of await quizReserveRows(best.category, best.level)) {
+      try {
+        existing.push(JSON.parse(String(row.payload)).question);
+      } catch {}
+    }
+
+    const questions = await generateTextQuizQuestions(best.category, QUIZ_RESERVE_BATCH, best.level, null, {
+      budgetMs: 70000,
+      noBank: true,
+      exclude: [...existing, ...bankQuestionTexts(best.category, best.level)]
+    });
+
+    if (!questions.length) return 'fail';
+    await quizReserveAdd(best.category, best.level, questions);
+    quizReserveDayCount++;
+    logger.info(
+      { category: best.category, level: best.level, added: questions.length, total: best.count + questions.length },
+      'Réserve quiz : questions ajoutées.'
+    );
+    return 'ok';
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Réserve quiz : réapprovisionnement échoué.');
+    return 'fail';
+  } finally {
+    quizReserveBusy = false;
+  }
+}
+
+function startQuizReserveWorker() {
+  if (quizReserveWorkerStarted) return;
+  quizReserveWorkerStarted = true;
+
+  const loop = async () => {
+    let delay = 10 * 60 * 1000;
+    try {
+      const status = await refillQuizReserveOnce();
+      if (status === 'ok') {
+        quizReserveFailStreak = 0;
+        delay = 45 * 1000;
+      } else if (status === 'fail') {
+        quizReserveFailStreak++;
+        delay = Math.min(15 * 60 * 1000, 2 * 60 * 1000 * quizReserveFailStreak); // on ménage l'API si elle est saturée
+      }
+    } catch {}
+    setTimeout(loop, delay);
+  };
+
+  loadQuizReserveDemand().finally(() => setTimeout(loop, 60 * 1000));
+}
+
+// Questions d'un quiz texte : réserve d'abord (instantané), le reste est généré en direct
 let lastQuizGenerationError = '';
 
 async function fetchAniListCharacters(page) {
@@ -9466,6 +9936,7 @@ async function boot() {
   }
 
   setInterval(renewInstanceLock, 15000);
+  startQuizReserveWorker();
 
   try {
     await startBot();

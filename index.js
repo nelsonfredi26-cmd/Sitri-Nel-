@@ -5452,10 +5452,6 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
   return true;
 }
 
-async function multimediaNotIntegrated(jid, message, command) {
-  return handlePlayOrVideoCommand(jid, message, command, '');
-}
-
 // ------------------------------------------------------------
 // 24. ROUTEUR : ANALYSE DES COMMANDES
 // ------------------------------------------------------------
@@ -6619,7 +6615,7 @@ async function handleMediaCommand(jid, message, command, args) {
   }
 
   if (command === 'play' || command === 'video') {
-    await multimediaNotIntegrated(jid, message, command);
+    await handlePlayOrVideoCommand(jid, message, command, args);
     return true;
   }
 

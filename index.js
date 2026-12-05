@@ -95,7 +95,7 @@ function resolvePairingNumber() {
 const CONFIG = {
   pairingNumber: resolvePairingNumber(),
   pairingCode: String(process.env.PAIRING_CODE || '').toUpperCase().replace(/[^A-Z0-9]/g, ''),
-  pairingRefreshMs: Number(process.env.PAIRING_REFRESH_MS || 300000),
+  pairingRefreshMs: Number(process.env.PAIRING_REFRESH_MS || 55000),
   ownerNumbers: readOwnerNumbers(),
   groqKey: cleanEnv(process.env.GROQ_API_KEY),
   groqModel: cleanEnv(process.env.GROQ_MODEL) || 'llama-3.3-70b-versatile',
@@ -9848,6 +9848,7 @@ const RECONNECT_DELAY = 5000;
 let pairingTimer = null;
 let pairingCodeText = '';
 let pairingCodeAt = 0;
+let pairingShownAt = 0;
 
 function stopPairingTimer() {
   if (pairingTimer) {
@@ -9857,19 +9858,25 @@ function stopPairingTimer() {
 
   pairingCodeText = '';
   pairingCodeAt = 0;
+  pairingShownAt = 0;
 }
 
 function showPairingCode(code, ageMs) {
+  pairingShownAt = Date.now();
+  const left = Math.max(0, Math.round((CONFIG.pairingRefreshMs - ageMs) / 1000));
+
   // Lignes courtes : le code reste lisible dans les logs Railway sur téléphone (pas de cadre qui déborde)
   console.log('');
   console.log('=== PAIRING CODE ===');
   console.log('');
   console.log(code);
   console.log('');
+  console.log(`Valable encore ~${left} s`);
+  console.log('Ouvre WhatsApp AVANT, entre ce code vite.');
   console.log('====================');
   console.log('');
 
-  logger.info(`CODE DE JUMELAGE : ${code} (demandé il y a ${formatDuration(Math.round(ageMs / 1000))})`);
+  logger.info(`CODE DE JUMELAGE : ${code} (valable encore ~${left} s)`);
 }
 
 async function requestPairingCode(socket) {
@@ -9888,7 +9895,7 @@ async function requestPairingCode(socket) {
   const age = Date.now() - pairingCodeAt;
 
   if (pairingCodeText && age < CONFIG.pairingRefreshMs) {
-    showPairingCode(pairingCodeText, age);
+    if (Date.now() - pairingShownAt >= 25000) showPairingCode(pairingCodeText, age);
     return;
   }
 
@@ -10037,7 +10044,7 @@ async function startBot() {
       await sleep(2500);
       if (socket !== sock || state.creds.registered) return;
       await requestPairingCode(socket);
-      pairingTimer = setInterval(() => requestPairingCode(socket), 20000);
+      pairingTimer = setInterval(() => requestPairingCode(socket), 10000);
     };
 
     socket.ev.on('connection.update', async update => {

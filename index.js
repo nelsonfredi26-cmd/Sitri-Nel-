@@ -9860,17 +9860,16 @@ function stopPairingTimer() {
 }
 
 function showPairingCode(code, ageMs) {
-  console.log('\n');
-  console.log('╔══════════════════════════════════╗');
-  console.log('║       SITRI-NEL PAIRING CODE      ║');
-  console.log('╠══════════════════════════════════╣');
-  console.log(`║           ${code}           ║`);
-  console.log('╚══════════════════════════════════╝');
-  console.log('\n');
+  // Lignes courtes : le code reste lisible dans les logs Railway sur téléphone (pas de cadre qui déborde)
+  console.log('');
+  console.log('=== PAIRING CODE ===');
+  console.log('');
+  console.log(code);
+  console.log('');
+  console.log('====================');
+  console.log('');
 
-  logger.info(
-    `CODE DE JUMELAGE : ${code} — demandé il y a ${formatDuration(Math.round(ageMs / 1000))}`
-  );
+  logger.info(`CODE DE JUMELAGE : ${code} (demandé il y a ${formatDuration(Math.round(ageMs / 1000))})`);
 }
 
 async function requestPairingCode(socket) {

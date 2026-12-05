@@ -9872,6 +9872,7 @@ function showPairingCode(code, ageMs) {
   console.log(code);
   console.log('');
   console.log(`Valable encore ~${left} s`);
+  console.log(`Numéro utilisé : ${CONFIG.pairingNumber}`);
   console.log('Ouvre WhatsApp AVANT, entre ce code vite.');
   console.log('====================');
   console.log('');

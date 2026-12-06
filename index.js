@@ -8355,8 +8355,12 @@ Réponds en JSON : {"questions":[{"type":"nom|court","person":false,"usual":"","
       }
     } catch (error) {
       failures++;
-      lastQuizGenerationError = `Groq : ${String(error?.response?.data?.error?.message || error?.message || error).slice(0, 150)}`;
-      logger.warn({ error: error?.message }, 'Sitri~Quiz : génération de questions échouée.');
+      const status = error?.response?.status;
+      const detail = String(error?.response?.data?.error?.message || error?.message || error).slice(0, 160);
+      lastQuizGenerationError = `Groq ${status || ''} : ${detail}`;
+      logger.warn({ status, detail }, 'Sitri~Quiz : génération de questions échouée.');
+      // Clé refusée, quota atteint ou plusieurs échecs de suite : on s'arrête, la réserve réessaiera plus tard
+      if ([400, 401, 403, 404, 429].includes(status) || failures >= 3) break;
       await sleep(Math.min(10000, 2000 * failures)); // on laisse respirer l'API (limite de débit)
     }
   }
@@ -9965,13 +9969,24 @@ async function startBot() {
     let version;
 
     try {
-      if (typeof Baileys.fetchLatestBaileysVersion === 'function') {
+      if (typeof Baileys.fetchLatestWaWebVersion === 'function') {
+        const web = await Baileys.fetchLatestWaWebVersion({});
+        if (web?.isLatest && Array.isArray(web.version) && web.version.length === 3) version = web.version;
+      }
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Version WhatsApp Web non récupérée, essai avec la liste Baileys.');
+    }
+
+    try {
+      if (!version && typeof Baileys.fetchLatestBaileysVersion === 'function') {
         const latest = await Baileys.fetchLatestBaileysVersion();
         version = latest?.version;
       }
     } catch (error) {
       logger.warn({ error: error?.message }, 'Version WhatsApp non récupérée, valeur par défaut utilisée.');
     }
+
+    logger.info({ version: version ? version.join('.') : 'défaut' }, 'Version WhatsApp utilisée.');
 
     const keys =
       typeof Baileys.makeCacheableSignalKeyStore === 'function'
